@@ -25,8 +25,13 @@ Shorts Info Extractor（影片資訊統計工具）
         結果區使用剩餘空間
   v2.6.2 結果區高度改為依內容自動調整（視窗隨之伸縮），只有內容超過 18 行（解析度種類
         特別多）才會自動拉長到上限並出現捲軸；複製按鈕固定在視窗底部
+  v2.7  視窗自動貼合內容、盡量一頁顯示（以螢幕高度為上限，超過才出現捲軸）；「複製結果」
+        移到「開始統計」正下方（位置固定不會被推動）；縮小標題；效率優化：ffprobe 改用
+        小探測量（讀取資料更少，失敗自動退回完整探測）、同資料夾重跑使用記憶體快取、
+        ffprobe 以低優先權執行、並行數依 CPU 核心數調整；移除「依資料夾名稱自動合併中英文
+        片名」：片名（樣板）不完全相同就是不同影片，各自列在下拉選單（需合併請勾選強制合併）
 """
-VERSION = "v2.6.2"
+VERSION = "v2.7"
 
 import json
 import math
@@ -47,8 +52,9 @@ from tkinter import font as tkfont
 VIDEO_EXTS = (".mp4",)
 PLACEHOLDER = "{#}"
 NUM_RE = re.compile(r"\d+")
-MAX_WORKERS = 4
-MAX_LINES = 18  # 結果區最多顯示行數，超過才出現捲軸
+MAX_WORKERS = min(6, max(2, os.cpu_count() or 2))  # 並行讀取數：視 CPU 核心數，上限 6
+FAST_PROBE = ["-probesize", "524288", "-analyzeduration", "500000"]  # 只讀少量資料
+_CACHE = {}  # (路徑, 大小, 修改時間) -> (秒數, 寬, 高)，同一次執行內重複統計免重讀
 
 # 視窗圖示（影片＋資訊），內嵌於程式內，不需額外檔案
 ICON_PNG_B64 = (
@@ -398,14 +404,16 @@ def find_ffprobe():
     return shutil.which("ffprobe")
 
 
-def probe(ffprobe, filepath):
-    """回傳 (秒數, 寬, 高)；秒數為 ffprobe 回報的精確值（含毫秒）"""
+def _run_probe(ffprobe, filepath, extra):
     cmd = [
-        ffprobe, "-v", "error", "-select_streams", "v:0",
+        ffprobe, "-v", "error", *extra, "-select_streams", "v:0",
         "-show_entries", "stream=width,height:format=duration",
         "-of", "json", filepath,
     ]
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    flags = 0
+    if os.name == "nt":
+        # 不開視窗＋低優先權（BELOW_NORMAL），避免拖慢其他工作
+        flags = subprocess.CREATE_NO_WINDOW | 0x00004000
     # --windowed 的 exe 沒有標準輸入，必須明確指定 stdin，否則可能卡住或出現 WinError 6
     out = subprocess.run(cmd, capture_output=True, text=True,
                          encoding="utf-8", errors="replace",
@@ -416,6 +424,27 @@ def probe(ffprobe, filepath):
     data = json.loads(out.stdout)
     stream = data["streams"][0]
     return float(data["format"]["duration"]), int(stream["width"]), int(stream["height"])
+
+
+def probe(ffprobe, filepath):
+    """回傳 (秒數, 寬, 高)；秒數為 ffprobe 回報的精確值（含毫秒）。
+    先用小探測量快速讀取；若結果不完整或失敗，退回預設的完整探測，確保結果一致。"""
+    try:
+        sec, w, h = _run_probe(ffprobe, filepath, FAST_PROBE)
+        if sec > 0 and w > 0 and h > 0:
+            return sec, w, h
+    except Exception:  # noqa
+        pass
+    return _run_probe(ffprobe, filepath, [])
+
+
+def cached_probe(ffprobe, filepath):
+    st = os.stat(filepath)
+    key = (filepath, st.st_size, st.st_mtime_ns)
+    hit = _CACHE.get(key)
+    if hit is None:
+        hit = _CACHE[key] = probe(ffprobe, filepath)
+    return hit
 
 
 def compress_ranges(nums):
@@ -440,35 +469,6 @@ def fmt_time(seconds):
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def norm(text):
-    """移除空白與標點（保留大小寫），用於片名比對；大小寫不同視為不同片名"""
-    return re.sub(r"[\W_]+", "", text, flags=re.U)
-
-
-def folder_aliases(folder):
-    """從資料夾名稱（中英文）與同資料夾圖片檔名取得片名別名（區分大小寫）"""
-    aliases = []
-    base = os.path.basename(os.path.normpath(folder))
-    for part in (re.sub(r"[^\x00-\x7f]+", " ", base),   # 英文部分
-                 re.sub(r"[\x00-\x7f]+", " ", base)):   # 中文部分
-        n = norm(part)
-        if len(n) >= 3:
-            aliases.append(n)
-    for name in os.listdir(folder):
-        stem, ext = os.path.splitext(name)
-        if ext.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-            n = norm(stem)
-            if len(n) >= 3:
-                aliases.append(n)
-    return aliases
-
-
-def template_matches(template, aliases):
-    """該檔名樣板（去掉集數）是否完整包含資料夾的某個片名別名"""
-    t = norm(template.replace(PLACEHOLDER, ""))
-    return any(a in t for a in aliases)
-
-
 def _ctx_score(stem, start, end):
     """數字前後的文字越像「集數」，分數越高（只用於無法以數量判斷時的平手情況）"""
     before, after = stem[max(0, start - 12):start], stem[end:end + 1]
@@ -484,9 +484,11 @@ def _ctx_score(stem, start, end):
 def scan_folder(folder, merge_all=False):
     """
     回傳 (groups, notes)
-    判斷方式：把檔名中的某一段數字換成佔位符，得到「樣板」；樣板完全相同（含大小寫）
-    的檔案視為同一部影片，被換掉的數字就是集數。若檔名有多段數字，選擇「共用該樣板的
-    檔案最多」的那一段。
+    判斷方式：把檔名中的某一段數字換成佔位符，得到「樣板」；樣板完全相同（含大小寫、
+    標點）的檔案視為同一部影片，被換掉的數字就是集數。樣板不同就是不同影片，各自成為
+    一個項目（例如中文片名與英文片名的檔案會分成兩部）。
+    若檔名有多段數字，選擇「共用該樣板的檔案最多」的那一段當作集數。
+    merge_all=True 時，所有樣板合併成一部（手動強制合併）。
     groups: {顯示片名: {集數: 檔名}}
     notes:  {顯示片名: [提示訊息]}（例如集數重複）
     """
@@ -510,14 +512,9 @@ def scan_folder(folder, merge_all=False):
         else:
             raw[key][ep] = name
 
-    aliases = folder_aliases(folder)
-    merged_keys, others = [], []
-    for key in raw:
-        (merged_keys if merge_all or template_matches(key, aliases) else others).append(key)
-
     groups, notes = {}, {}
 
-    def merge(keys):
+    def add(keys):
         eps, msgs = {}, []
         for k in keys:
             msgs += dup[k]
@@ -530,10 +527,11 @@ def scan_folder(folder, merge_all=False):
         groups[label] = eps
         notes[label] = msgs
 
-    if merged_keys:
-        merge(merged_keys)
-    for k in others:
-        merge([k])
+    if merge_all and raw:
+        add(list(raw))
+    else:
+        for k in raw:
+            add([k])
     return groups, notes
 
 
@@ -545,7 +543,7 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
         progress(0, total, "")
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(probe, ffprobe, os.path.join(folder, fname)): (ep, fname)
+        futures = {pool.submit(cached_probe, ffprobe, os.path.join(folder, fname)): (ep, fname)
                    for ep, fname in items}
         for done, fut in enumerate(as_completed(futures), 1):
             ep, fname = futures[fut]
@@ -588,7 +586,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"Shorts Info Extractor {VERSION}")
-        self.minsize(520, 300)
+        self.minsize(560, 200)
         self.configure(bg=BG)
         self.groups, self.notes, self._titles = {}, {}, []
         self.q = queue.Queue()
@@ -621,7 +619,7 @@ class App(tk.Tk):
         st.configure("TFrame", background=BG)
         st.configure("TLabel", background=BG, foreground=FG)
         st.configure("Muted.TLabel", foreground=MUTED)
-        st.configure("Title.TLabel", font=(tkfont.nametofont("TkDefaultFont").actual("family"), 15, "bold"))
+        st.configure("Title.TLabel", font=(tkfont.nametofont("TkDefaultFont").actual("family"), 11, "bold"))
         st.configure("TCheckbutton", background=BG, foreground=FG)
         st.configure("TEntry", fieldbackground="white", bordercolor=BORDER, padding=5)
         st.configure("TCombobox", fieldbackground="white", bordercolor=BORDER, padding=5)
@@ -636,64 +634,82 @@ class App(tk.Tk):
                      bordercolor="#e5e7eb", lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
 
     def _build(self):
-        pad = ttk.Frame(self, padding=(18, 14, 18, 14))
+        pad = ttk.Frame(self, padding=(16, 10, 16, 14))
         pad.pack(fill="both", expand=True)
 
         head = ttk.Frame(pad)
-        head.pack(fill="x", pady=(0, 12))
+        head.pack(fill="x", pady=(0, 8))
         ttk.Label(head, text="Shorts Info Extractor", style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text=VERSION, style="Muted.TLabel").pack(side="left", padx=(8, 0), pady=(6, 0))
+        ttk.Label(head, text=VERSION, style="Muted.TLabel").pack(side="left", padx=(6, 0))
 
-        row1 = ttk.Frame(pad)
-        row1.pack(fill="x")
+        # 上方操作區：右側三顆按鈕垂直排列、等寬，位置固定
+        top = ttk.Frame(pad)
+        top.pack(fill="x")
+        top.columnconfigure(1, weight=1)
+        top.columnconfigure(2, minsize=112)
+
         self.folder_var = tk.StringVar()
-        ttk.Entry(row1, textvariable=self.folder_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row1, text="選擇資料夾", command=self.choose).pack(side="left", padx=(8, 0))
+        ttk.Entry(top, textvariable=self.folder_var).grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Button(top, text="選擇資料夾", command=self.choose).grid(
+            row=0, column=2, sticky="ew", padx=(8, 0))
 
-        row2 = ttk.Frame(pad)
-        row2.pack(fill="x", pady=(10, 0))
-        ttk.Label(row2, text="影片名稱").pack(side="left", padx=(0, 8))
+        ttk.Label(top, text="影片名稱").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
         self.title_var = tk.StringVar()
-        self.combo = ttk.Combobox(row2, textvariable=self.title_var, state="readonly")
-        self.combo.pack(side="left", fill="x", expand=True)
-        self.btn_run = ttk.Button(row2, text="開始統計", style="Accent.TButton", command=self.run)
-        self.btn_run.pack(side="left", padx=(8, 0))
+        self.combo = ttk.Combobox(top, textvariable=self.title_var, state="readonly")
+        self.combo.grid(row=1, column=1, sticky="ew", pady=(8, 0))
+        self.btn_run = ttk.Button(top, text="開始統計", style="Accent.TButton", command=self.run)
+        self.btn_run.grid(row=1, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
 
-        ttk.Checkbutton(pad, text="資料夾內所有影片視為同一部（強制合併不同片名）",
-                        variable=self.merge_all, command=self.rescan).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(top, text="資料夾內所有影片視為同一部（強制合併不同片名）",
+                        variable=self.merge_all, command=self.rescan).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(top, text="複製結果", command=self.copy).grid(
+            row=2, column=2, sticky="ew", padx=(8, 0), pady=(8, 0))
 
         self.bar = ttk.Progressbar(pad, mode="determinate")
-        self.bar.pack(fill="x", pady=(12, 0))
+        self.bar.pack(fill="x", pady=(10, 0))
         self.status_var = tk.StringVar()
         ttk.Label(pad, textvariable=self.status_var, style="Muted.TLabel").pack(anchor="w", pady=(3, 6))
-
-        ttk.Button(pad, text="複製結果", command=self.copy).pack(side="bottom", anchor="e", pady=(10, 0))
 
         box = tk.Frame(pad, bg="white", highlightthickness=1, highlightbackground=BORDER,
                        highlightcolor=BORDER)
         box.pack(side="top", fill="x")
         self.sb = ttk.Scrollbar(box, orient="vertical")
         self.text = tk.Text(box, font=("Consolas", 12), bg="white", fg=FG, relief="flat",
-                            padx=12, pady=10, wrap="word", height=3, yscrollcommand=self.sb.set,
+                            padx=12, pady=8, wrap="word", height=3, yscrollcommand=self.sb.set,
                             highlightthickness=0, borderwidth=0)
         self.text.pack(side="left", fill="x", expand=True)
         self.sb.config(command=self.text.yview)
 
     def _resize(self, initial=False):
-        """視窗高度貼合內容；保留目前寬度"""
+        """視窗貼合內容；保留目前寬度與位置，並確保不超出螢幕底部"""
         self.update_idletasks()
         w = 640 if initial or self.winfo_width() <= 1 else self.winfo_width()
-        self.geometry(f"{w}x{self.winfo_reqheight()}")
+        h = self.winfo_reqheight()
+        if initial:
+            self.geometry(f"{w}x{h}")
+            return
+        x, y = self.winfo_x(), self.winfo_y()
+        limit = self.winfo_screenheight() - 80  # 預留工作列與標題列
+        y = max(0, min(y, limit - h))
+        self.geometry(f"{w}x{h}+{x}+{y}")
 
     def _fit_text(self):
-        """結果區高度依內容自動調整，超過上限才顯示捲軸"""
+        """結果區依內容一頁顯示；內容超過螢幕可用高度時才限制高度並出現捲軸"""
         self.update_idletasks()
         try:
             lines = self.text.count("1.0", "end-1c", "displaylines")[0] + 1
         except (tk.TclError, TypeError, IndexError):
             lines = int(self.text.index("end-1c").split(".")[0])
-        self.text.config(height=max(3, min(lines, MAX_LINES)))
-        if lines > MAX_LINES:
+        lines = max(3, lines)
+        self.text.config(height=1)
+        self.update_idletasks()
+        base_h = self.winfo_reqheight()                      # 結果區僅 1 行時的視窗高度
+        line_px = tkfont.Font(font=self.text["font"]).metrics("linespace")
+        room = int((self.winfo_screenheight() - 80 - base_h) / line_px) + 1
+        max_lines = max(6, room)
+        self.text.config(height=min(lines, max_lines))
+        if lines > max_lines:
             self.sb.pack(side="right", fill="y", before=self.text)
         else:
             self.sb.pack_forget()
@@ -741,7 +757,7 @@ class App(tk.Tk):
             self.title_var.set("")
             self._titles = []
             return
-        self._titles = sorted(self.groups, key=lambda t: -len(self.groups[t]))
+        self._titles = sorted(self.groups, key=lambda t: (-len(self.groups[t]), t))
         self.combo["values"] = [f"{t}（{len(self.groups[t])}集）" for t in self._titles]
         self.combo.current(0)
 
