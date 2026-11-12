@@ -30,8 +30,10 @@ Shorts Info Extractor（影片資訊統計工具）
         小探測量（讀取資料更少，失敗自動退回完整探測）、同資料夾重跑使用記憶體快取、
         ffprobe 以低優先權執行、並行數依 CPU 核心數調整；移除「依資料夾名稱自動合併中英文
         片名」：片名（樣板）不完全相同就是不同影片，各自列在下拉選單（需合併請勾選強制合併）
+  v2.7.1 路徑欄可直接貼上路徑後按 Enter 載入（自動去除引號；若貼的是檔案則取其所在資料夾）；
+        路徑無效時才跳出選擇資料夾視窗，並從最接近的上層資料夾開始
 """
-VERSION = "v2.7"
+VERSION = "v2.7.1"
 
 import json
 import math
@@ -649,7 +651,10 @@ class App(tk.Tk):
         top.columnconfigure(2, minsize=112)
 
         self.folder_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.folder_var).grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.entry = ttk.Entry(top, textvariable=self.folder_var)
+        self.entry.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.entry.bind("<Return>", self.on_enter)
+        self.entry.bind("<KP_Enter>", self.on_enter)
         ttk.Button(top, text="選擇資料夾", command=self.choose).grid(
             row=0, column=2, sticky="ew", padx=(8, 0))
 
@@ -739,12 +744,32 @@ class App(tk.Tk):
         t.after(ms, lambda: (t.destroy(), setattr(self, "_toast", None)))
 
     # --- 功能
-    def choose(self):
-        folder = filedialog.askdirectory()
+    def choose(self, initialdir=None):
+        folder = filedialog.askdirectory(initialdir=initialdir or None)
         if not folder:
             return
         self.folder_var.set(folder)
         self.rescan()
+
+    def on_enter(self, _event=None):
+        """路徑欄按 Enter：路徑有效就直接載入；無效才跳出選擇資料夾視窗"""
+        raw = self.folder_var.get().strip().strip("\"'").strip()
+        path = os.path.expandvars(os.path.expanduser(raw)) if raw else ""
+        if path and os.path.isfile(path):          # 貼成檔案路徑時，改用它所在的資料夾
+            path = os.path.dirname(path)
+        if path and os.path.isdir(path):
+            self.folder_var.set(os.path.normpath(path))
+            self.rescan()
+        else:
+            near = os.path.dirname(path) if path else ""
+            while near and not os.path.isdir(near):  # 從最接近的存在的上層資料夾開始選
+                parent = os.path.dirname(near)
+                if parent == near:
+                    near = ""
+                    break
+                near = parent
+            self.choose(initialdir=near)
+        return "break"
 
     def rescan(self):
         folder = self.folder_var.get()
