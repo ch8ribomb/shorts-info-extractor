@@ -20,8 +20,9 @@ Shorts Info Extractor（影片資訊統計工具）
   v2.4  圖示改用使用者提供的 ShortsInfoExtractor.ico（視窗與 exe 皆套用）
   v2.5  不再限定「-第N集」格式：改以「檔名除了一個變動數字外完全相同」判斷同一部與集數
         （例：第06集_片名、片名_E041 皆可）；片名比對區分大小寫，大小寫不同視為不同影片
+  v2.6  所有集數解析度都相同時，簡化顯示為「解析度：1080x1920」（不再列集數區間）
 """
-VERSION = "v2.5"
+VERSION = "v2.6"
 
 import json
 import math
@@ -555,9 +556,13 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
     for ep, (_, w, h) in results.items():
         res_map[f"{w}x{h}"].append(ep)
 
-    lines = [f"{len(episodes)}集", f"總時長：{fmt_time(total_sec)}", "解析度："]
-    for res, eps in sorted(res_map.items(), key=lambda kv: (-len(kv[1]), min(kv[1]))):
-        lines.append(f"{res}:{compress_ranges(eps)}")
+    lines = [f"{len(episodes)}集", f"總時長：{fmt_time(total_sec)}"]
+    if len(res_map) == 1:  # 全部解析度相同：一行帶過
+        lines.append(f"解析度：{next(iter(res_map))}")
+    else:
+        lines.append("解析度：")
+        for res, eps in sorted(res_map.items(), key=lambda kv: (-len(kv[1]), min(kv[1]))):
+            lines.append(f"{res}:{compress_ranges(eps)}")
     if notes:
         lines += ["", "【提示】"] + notes
     if errors:
