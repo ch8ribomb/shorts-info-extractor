@@ -21,8 +21,12 @@ Shorts Info Extractor（影片資訊統計工具）
   v2.5  不再限定「-第N集」格式：改以「檔名除了一個變動數字外完全相同」判斷同一部與集數
         （例：第06集_片名、片名_E041 皆可）；片名比對區分大小寫，大小寫不同視為不同影片
   v2.6  所有集數解析度都相同時，簡化顯示為「解析度：1080x1920」（不再列集數區間）
+  v2.6.1 修正視窗高度較小時「複製結果」按鈕被擠出畫面：按鈕改為固定在視窗底部，
+        結果區使用剩餘空間
+  v2.6.2 結果區高度改為依內容自動調整（視窗隨之伸縮），只有內容超過 18 行（解析度種類
+        特別多）才會自動拉長到上限並出現捲軸；複製按鈕固定在視窗底部
 """
-VERSION = "v2.6"
+VERSION = "v2.6.2"
 
 import json
 import math
@@ -44,6 +48,7 @@ VIDEO_EXTS = (".mp4",)
 PLACEHOLDER = "{#}"
 NUM_RE = re.compile(r"\d+")
 MAX_WORKERS = 4
+MAX_LINES = 18  # 結果區最多顯示行數，超過才出現捲軸
 
 # 視窗圖示（影片＋資訊），內嵌於程式內，不需額外檔案
 ICON_PNG_B64 = (
@@ -583,8 +588,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"Shorts Info Extractor {VERSION}")
-        self.geometry("640x560")
-        self.minsize(520, 440)
+        self.minsize(520, 300)
         self.configure(bg=BG)
         self.groups, self.notes, self._titles = {}, {}, []
         self.q = queue.Queue()
@@ -593,6 +597,7 @@ class App(tk.Tk):
         self._set_icon()
         self._style()
         self._build()
+        self._resize(initial=True)
 
     # --- 外觀
     def _set_icon(self):
@@ -662,18 +667,37 @@ class App(tk.Tk):
         self.status_var = tk.StringVar()
         ttk.Label(pad, textvariable=self.status_var, style="Muted.TLabel").pack(anchor="w", pady=(3, 6))
 
+        ttk.Button(pad, text="複製結果", command=self.copy).pack(side="bottom", anchor="e", pady=(10, 0))
+
         box = tk.Frame(pad, bg="white", highlightthickness=1, highlightbackground=BORDER,
                        highlightcolor=BORDER)
-        box.pack(fill="both", expand=True)
-        sb = ttk.Scrollbar(box, orient="vertical")
-        sb.pack(side="right", fill="y")
+        box.pack(side="top", fill="x")
+        self.sb = ttk.Scrollbar(box, orient="vertical")
         self.text = tk.Text(box, font=("Consolas", 12), bg="white", fg=FG, relief="flat",
-                            padx=12, pady=10, wrap="word", yscrollcommand=sb.set,
+                            padx=12, pady=10, wrap="word", height=3, yscrollcommand=self.sb.set,
                             highlightthickness=0, borderwidth=0)
-        self.text.pack(side="left", fill="both", expand=True)
-        sb.config(command=self.text.yview)
+        self.text.pack(side="left", fill="x", expand=True)
+        self.sb.config(command=self.text.yview)
 
-        ttk.Button(pad, text="複製結果", command=self.copy).pack(anchor="e", pady=(10, 0))
+    def _resize(self, initial=False):
+        """視窗高度貼合內容；保留目前寬度"""
+        self.update_idletasks()
+        w = 640 if initial or self.winfo_width() <= 1 else self.winfo_width()
+        self.geometry(f"{w}x{self.winfo_reqheight()}")
+
+    def _fit_text(self):
+        """結果區高度依內容自動調整，超過上限才顯示捲軸"""
+        self.update_idletasks()
+        try:
+            lines = self.text.count("1.0", "end-1c", "displaylines")[0] + 1
+        except (tk.TclError, TypeError, IndexError):
+            lines = int(self.text.index("end-1c").split(".")[0])
+        self.text.config(height=max(3, min(lines, MAX_LINES)))
+        if lines > MAX_LINES:
+            self.sb.pack(side="right", fill="y", before=self.text)
+        else:
+            self.sb.pack_forget()
+        self._resize()
 
     # --- 浮動提示（自動消失，不需按確認）
     def toast(self, msg, ms=1300):
@@ -736,6 +760,7 @@ class App(tk.Tk):
         self.btn_run.state(["disabled"])
         self.text.delete("1.0", "end")
         self.text.insert("end", f"統計中…\n使用 ffprobe：{ffprobe}")
+        self._fit_text()
         self.status_var.set("")
         self.bar.config(value=0)
 
@@ -770,6 +795,7 @@ class App(tk.Tk):
     def done(self, report):
         self.text.delete("1.0", "end")
         self.text.insert("end", report)
+        self._fit_text()
         self.status_var.set("")
         self.btn_run.state(["!disabled"])
 
