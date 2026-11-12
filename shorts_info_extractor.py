@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Shorts Info Extractor（影片資訊統計工具）
-掃描資料夾內「片名-第0xx集.mp4」的檔案，統計總集數、總時長與各集解析度。
+掃描資料夾內的 .mp4：檔名中除了「一個會變動的數字（集數）」之外，其餘文字必須完全一樣
+才視為同一部影片，統計總集數、總時長與各集解析度。
 需求：Python 3.8+（內建 tkinter）、ffprobe（隨 FFmpeg 提供，需在 PATH 內）
 
 版本紀錄
@@ -17,8 +18,10 @@ Shorts Info Extractor（影片資訊統計工具）
         視窗與 exe 皆套用）；介面改為簡潔扁平風格；ffprobe 改為 4 條並行讀取以縮短
         統計時間；總時長以各集精確秒數（毫秒）加總後再四捨五入
   v2.4  圖示改用使用者提供的 ShortsInfoExtractor.ico（視窗與 exe 皆套用）
+  v2.5  不再限定「-第N集」格式：改以「檔名除了一個變動數字外完全相同」判斷同一部與集數
+        （例：第06集_片名、片名_E041 皆可）；片名比對區分大小寫，大小寫不同視為不同影片
 """
-VERSION = "v2.4"
+VERSION = "v2.5"
 
 import json
 import math
@@ -31,13 +34,14 @@ import sys
 import threading
 import traceback
 import tkinter as tk
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 VIDEO_EXTS = (".mp4",)
-EP_PATTERN = re.compile(r"^(?P<title>.+?)-第\s*(?P<ep>\d+)\s*集\.mp4$", re.I)
+PLACEHOLDER = "{#}"
+NUM_RE = re.compile(r"\d+")
 MAX_WORKERS = 4
 
 # 視窗圖示（影片＋資訊），內嵌於程式內，不需額外檔案
@@ -431,76 +435,99 @@ def fmt_time(seconds):
 
 
 def norm(text):
-    """移除空白與標點、轉小寫，用於比對片名"""
-    return re.sub(r"[\W_]+", "", text, flags=re.U).lower()
+    """移除空白與標點（保留大小寫），用於片名比對；大小寫不同視為不同片名"""
+    return re.sub(r"[\W_]+", "", text, flags=re.U)
 
 
 def folder_aliases(folder):
-    """從資料夾名稱（中英文）與同資料夾圖片檔名取得片名別名"""
+    """從資料夾名稱（中英文）與同資料夾圖片檔名取得片名別名（區分大小寫）"""
     aliases = []
     base = os.path.basename(os.path.normpath(folder))
     for part in (re.sub(r"[^\x00-\x7f]+", " ", base),   # 英文部分
                  re.sub(r"[\x00-\x7f]+", " ", base)):   # 中文部分
         n = norm(part)
-        if len(n) >= 2:
+        if len(n) >= 3:
             aliases.append(n)
     for name in os.listdir(folder):
         stem, ext = os.path.splitext(name)
         if ext.lower() in (".png", ".jpg", ".jpeg", ".webp"):
             n = norm(stem)
-            if len(n) >= 2:
+            if len(n) >= 3:
                 aliases.append(n)
     return aliases
 
 
-def title_matches(title, aliases):
-    t = norm(title)
-    for a in aliases:
-        if t == a or (len(a) >= 4 and len(t) >= 4 and (a in t or t in a)):
-            return True
-    return False
+def template_matches(template, aliases):
+    """該檔名樣板（去掉集數）是否完整包含資料夾的某個片名別名"""
+    t = norm(template.replace(PLACEHOLDER, ""))
+    return any(a in t for a in aliases)
+
+
+def _ctx_score(stem, start, end):
+    """數字前後的文字越像「集數」，分數越高（只用於無法以數量判斷時的平手情況）"""
+    before, after = stem[max(0, start - 12):start], stem[end:end + 1]
+    if before.endswith("第") or after in ("集", "话", "話"):
+        return 3
+    if re.search(r"(?:ep(?:isode)?|e|#)[\s._-]*$", before, re.I):
+        return 2
+    if before == "" or before[-1] in "_-. ":
+        return 1
+    return 0
 
 
 def scan_folder(folder, merge_all=False):
     """
     回傳 (groups, notes)
-    groups: {顯示片名: {集數: 檔名}}，中英文片名若屬同一部會合併
-    notes:  {顯示片名: [提示訊息]}（例如中英文版本集數重複）
+    判斷方式：把檔名中的某一段數字換成佔位符，得到「樣板」；樣板完全相同（含大小寫）
+    的檔案視為同一部影片，被換掉的數字就是集數。若檔名有多段數字，選擇「共用該樣板的
+    檔案最多」的那一段。
+    groups: {顯示片名: {集數: 檔名}}
+    notes:  {顯示片名: [提示訊息]}（例如集數重複）
     """
-    raw = defaultdict(dict)  # 原始片名 -> {集數: 檔名}
+    cands, counts = {}, Counter()
     for name in sorted(os.listdir(folder)):
-        if not name.lower().endswith(VIDEO_EXTS):
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in VIDEO_EXTS:
             continue
-        m = EP_PATTERN.match(name)
-        if m:
-            raw[m.group("title")][int(m.group("ep"))] = name
+        found = [(stem[:m.start()] + PLACEHOLDER + stem[m.end():], int(m.group()),
+                  _ctx_score(stem, m.start(), m.end()), m.start())
+                 for m in NUM_RE.finditer(stem)]
+        if found:
+            cands[name] = found
+            counts.update({c[0] for c in found})
+
+    raw, dup = defaultdict(dict), defaultdict(list)  # 樣板 -> {集數: 檔名}
+    for name, found in cands.items():
+        key, ep, _, _ = max(found, key=lambda c: (counts[c[0]], c[2], c[3]))
+        if ep in raw[key]:
+            dup[key].append(f"第{ep}集重複：{raw[key][ep]} 與 {name}（僅計算前者）")
+        else:
+            raw[key][ep] = name
 
     aliases = folder_aliases(folder)
-    merged_titles, others = [], []
-    for title in raw:
-        if merge_all or title_matches(title, aliases):
-            merged_titles.append(title)
-        else:
-            others.append(title)
+    merged_keys, others = [], []
+    for key in raw:
+        (merged_keys if merge_all or template_matches(key, aliases) else others).append(key)
 
     groups, notes = {}, {}
 
-    def merge(titles):
+    def merge(keys):
         eps, msgs = {}, []
-        for t in titles:
-            for ep, fname in raw[t].items():
+        for k in keys:
+            msgs += dup[k]
+            for ep, fname in raw[k].items():
                 if ep in eps:
                     msgs.append(f"第{ep}集重複：{eps[ep]} 與 {fname}（僅計算前者）")
                 else:
                     eps[ep] = fname
-        key = " / ".join(titles)
-        groups[key] = eps
-        notes[key] = msgs
+        label = " / ".join(k.replace(PLACEHOLDER, "[#]") for k in keys)
+        groups[label] = eps
+        notes[label] = msgs
 
-    if merged_titles:
-        merge(merged_titles)
-    for t in others:
-        merge([t])
+    if merged_keys:
+        merge(merged_keys)
+    for k in others:
+        merge([k])
     return groups, notes
 
 
@@ -680,7 +707,7 @@ class App(tk.Tk):
             return
         self.groups, self.notes = scan_folder(folder, self.merge_all.get())
         if not self.groups:
-            messagebox.showwarning("提示", "找不到符合「片名-第0xx集」格式的影片。")
+            messagebox.showwarning("提示", "找不到可辨識集數的 .mp4 影片（檔名中需含集數數字）。")
             self.combo["values"] = ()
             self.title_var.set("")
             self._titles = []
