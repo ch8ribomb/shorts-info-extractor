@@ -32,8 +32,10 @@ Shorts Info Extractor（影片資訊統計工具）
         片名」：片名（樣板）不完全相同就是不同影片，各自列在下拉選單（需合併請勾選強制合併）
   v2.7.1 路徑欄可直接貼上路徑後按 Enter 載入（自動去除引號；若貼的是檔案則取其所在資料夾）；
         路徑無效時才跳出選擇資料夾視窗，並從最接近的上層資料夾開始
+  v2.7.2 「選擇資料夾」視窗改從合理位置開啟：路徑欄目前的資料夾（開在其上一層，方便選同層
+        的其他資料夾）；路徑欄空白時改用上次使用的資料夾（關閉程式後仍會記住）
 """
-VERSION = "v2.7.1"
+VERSION = "v2.7.2"
 
 import json
 import math
@@ -56,6 +58,8 @@ PLACEHOLDER = "{#}"
 NUM_RE = re.compile(r"\d+")
 MAX_WORKERS = min(6, max(2, os.cpu_count() or 2))  # 並行讀取數：視 CPU 核心數，上限 6
 FAST_PROBE = ["-probesize", "524288", "-analyzeduration", "500000"]  # 只讀少量資料
+CONFIG_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
+                           "ShortsInfoExtractor", "config.json")
 _CACHE = {}  # (路徑, 大小, 修改時間) -> (秒數, 寬, 高)，同一次執行內重複統計免重讀
 
 # 視窗圖示（影片＋資訊），內嵌於程式內，不需額外檔案
@@ -391,6 +395,24 @@ ICON_PNG_B64 = (
 )
 
 
+def load_config():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False)
+    except Exception:  # noqa  設定存不了不影響主要功能
+        pass
+
+
 def find_ffprobe():
     """依序尋找：打包進 exe 內的 → exe/程式同資料夾 → 系統 PATH"""
     exe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
@@ -590,6 +612,7 @@ class App(tk.Tk):
         self.title(f"Shorts Info Extractor {VERSION}")
         self.minsize(560, 200)
         self.configure(bg=BG)
+        self.cfg = load_config()
         self.groups, self.notes, self._titles = {}, {}, []
         self.q = queue.Queue()
         self.merge_all = tk.BooleanVar(value=False)
@@ -744,8 +767,32 @@ class App(tk.Tk):
         t.after(ms, lambda: (t.destroy(), setattr(self, "_toast", None)))
 
     # --- 功能
+    def _dialog_start(self):
+        """選擇資料夾視窗的起始位置：
+        路徑欄有有效資料夾 → 開在它的上一層（方便選同層的其他資料夾）；
+        路徑欄無效 → 最接近的、實際存在的上層資料夾；
+        路徑欄空白 → 上次使用的資料夾（同樣開在上一層）。"""
+        raw = self.folder_var.get().strip().strip("\"'").strip()
+        path = os.path.expandvars(os.path.expanduser(raw)) if raw else ""
+        if path and os.path.isfile(path):
+            path = os.path.dirname(path)
+        if not path:
+            path = self.cfg.get("last_folder", "")
+        if not path:
+            return None
+        p = os.path.normpath(path)
+        if os.path.isdir(p):
+            parent = os.path.dirname(p)
+            return parent if parent != p and os.path.isdir(parent) else p
+        while p and not os.path.isdir(p):
+            nxt = os.path.dirname(p)
+            if nxt == p:
+                return None
+            p = nxt
+        return p or None
+
     def choose(self, initialdir=None):
-        folder = filedialog.askdirectory(initialdir=initialdir or None)
+        folder = filedialog.askdirectory(initialdir=initialdir or self._dialog_start())
         if not folder:
             return
         self.folder_var.set(folder)
@@ -761,14 +808,7 @@ class App(tk.Tk):
             self.folder_var.set(os.path.normpath(path))
             self.rescan()
         else:
-            near = os.path.dirname(path) if path else ""
-            while near and not os.path.isdir(near):  # 從最接近的存在的上層資料夾開始選
-                parent = os.path.dirname(near)
-                if parent == near:
-                    near = ""
-                    break
-                near = parent
-            self.choose(initialdir=near)
+            self.choose()
         return "break"
 
     def rescan(self):
@@ -776,6 +816,9 @@ class App(tk.Tk):
         if not folder or not os.path.isdir(folder):
             return
         self.groups, self.notes = scan_folder(folder, self.merge_all.get())
+        if self.cfg.get("last_folder") != folder:
+            self.cfg["last_folder"] = folder
+            save_config(self.cfg)
         if not self.groups:
             messagebox.showwarning("提示", "找不到可辨識集數的 .mp4 影片（檔名中需含集數數字）。")
             self.combo["values"] = ()
