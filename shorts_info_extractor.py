@@ -34,8 +34,10 @@ Shorts Info Extractor（影片資訊統計工具）
         路徑無效時才跳出選擇資料夾視窗，並從最接近的上層資料夾開始
   v2.7.2 「選擇資料夾」視窗改從合理位置開啟：路徑欄目前的資料夾（開在其上一層，方便選同層
         的其他資料夾）；路徑欄空白時改用上次使用的資料夾（關閉程式後仍會記住）
+  v2.8  版本號旁新增「設定 ▾」下拉選單：可設定「預設資料夾」，並選擇「選擇資料夾」視窗要
+        從「上次使用的資料夾」或「預設資料夾」開啟（設定會記住，不佔用主畫面版面）
 """
-VERSION = "v2.7.2"
+VERSION = "v2.8"
 
 import json
 import math
@@ -613,6 +615,7 @@ class App(tk.Tk):
         self.minsize(560, 200)
         self.configure(bg=BG)
         self.cfg = load_config()
+        self.start_mode = tk.StringVar(value="default" if self.cfg.get("start_mode") == "default" else "last")
         self.groups, self.notes, self._titles = {}, {}, []
         self.q = queue.Queue()
         self.merge_all = tk.BooleanVar(value=False)
@@ -644,6 +647,9 @@ class App(tk.Tk):
         st.configure("TFrame", background=BG)
         st.configure("TLabel", background=BG, foreground=FG)
         st.configure("Muted.TLabel", foreground=MUTED)
+        st.configure("Muted.TMenubutton", background=BG, foreground=MUTED, borderwidth=0,
+                     relief="flat", padding=(6, 1), arrowsize=0)
+        st.map("Muted.TMenubutton", foreground=[("active", ACCENT)], background=[("active", BG)])
         st.configure("Title.TLabel", font=(tkfont.nametofont("TkDefaultFont").actual("family"), 11, "bold"))
         st.configure("TCheckbutton", background=BG, foreground=FG)
         st.configure("TEntry", fieldbackground="white", bordercolor=BORDER, padding=5)
@@ -666,6 +672,7 @@ class App(tk.Tk):
         head.pack(fill="x", pady=(0, 8))
         ttk.Label(head, text="Shorts Info Extractor", style="Title.TLabel").pack(side="left")
         ttk.Label(head, text=VERSION, style="Muted.TLabel").pack(side="left", padx=(6, 0))
+        self._build_settings_menu(head)
 
         # 上方操作區：右側三顆按鈕垂直排列、等寬，位置固定
         top = ttk.Frame(pad)
@@ -767,11 +774,65 @@ class App(tk.Tk):
         t.after(ms, lambda: (t.destroy(), setattr(self, "_toast", None)))
 
     # --- 功能
-    def _dialog_start(self):
+    # --- 設定選單
+    def _build_settings_menu(self, parent):
+        mb = ttk.Menubutton(parent, text="設定 ▾", style="Muted.TMenubutton", direction="below")
+        mb.pack(side="left", padx=(6, 0))
+        self.menu = tk.Menu(mb, tearoff=0, postcommand=self._refresh_menu)
+        self.menu.add_command(label="設定預設資料夾…", command=self.set_default_folder)
+        self.menu.add_command(label="", state="disabled")                      # 目前預設（顯示用）
+        self.menu.add_command(label="清除預設資料夾", command=self.clear_default_folder)
+        self.menu.add_separator()
+        self.menu.add_command(label="「選擇資料夾」視窗開啟位置：", state="disabled")
+        self.menu.add_radiobutton(label="上次使用的資料夾", variable=self.start_mode,
+                                  value="last", command=self.on_mode)
+        self.menu.add_radiobutton(label="預設資料夾", variable=self.start_mode,
+                                  value="default", command=self.on_mode)
+        mb["menu"] = self.menu
+
+    @staticmethod
+    def _short(path, n=46):
+        return path if len(path) <= n else path[:18] + "…" + path[-(n - 19):]
+
+    def _refresh_menu(self):
+        d = self.cfg.get("default_folder", "")
+        self.menu.entryconfig(1, label=f"目前預設：{self._short(d)}" if d else "目前預設：尚未設定")
+        self.menu.entryconfig(2, state="normal" if d else "disabled")
+
+    def set_default_folder(self):
+        cur = self.cfg.get("default_folder", "")
+        start = cur if cur and os.path.isdir(cur) else self._dialog_start(ignore_default=True)
+        folder = filedialog.askdirectory(initialdir=start, title="選擇預設資料夾")
+        if not folder:
+            return False
+        self.cfg["default_folder"] = os.path.normpath(folder)
+        save_config(self.cfg)
+        self.toast("已設定預設資料夾")
+        return True
+
+    def clear_default_folder(self):
+        self.cfg.pop("default_folder", None)
+        save_config(self.cfg)
+        self.toast("已清除預設資料夾")
+
+    def on_mode(self):
+        """切到「預設資料夾」但尚未設定時，先請使用者設定；取消則退回「上次使用」"""
+        if self.start_mode.get() == "default" and not self.cfg.get("default_folder"):
+            if not self.set_default_folder():
+                self.start_mode.set("last")
+        self.cfg["start_mode"] = self.start_mode.get()
+        save_config(self.cfg)
+
+    def _dialog_start(self, ignore_default=False):
         """選擇資料夾視窗的起始位置：
         路徑欄有有效資料夾 → 開在它的上一層（方便選同層的其他資料夾）；
         路徑欄無效 → 最接近的、實際存在的上層資料夾；
-        路徑欄空白 → 上次使用的資料夾（同樣開在上一層）。"""
+        路徑欄空白 → 上次使用的資料夾（同樣開在上一層）。
+        若在設定中選了「預設資料夾」且該資料夾存在，一律從預設資料夾開始。"""
+        if not ignore_default and self.start_mode.get() == "default":
+            d = self.cfg.get("default_folder", "")
+            if d and os.path.isdir(d):
+                return d
         raw = self.folder_var.get().strip().strip("\"'").strip()
         path = os.path.expandvars(os.path.expanduser(raw)) if raw else ""
         if path and os.path.isfile(path):
