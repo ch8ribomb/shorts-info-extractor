@@ -36,8 +36,10 @@ Shorts Info Extractor（影片資訊統計工具）
         的其他資料夾）；路徑欄空白時改用上次使用的資料夾（關閉程式後仍會記住）
   v2.8  版本號旁新增「設定 ▾」下拉選單：可設定「預設資料夾」，並選擇「選擇資料夾」視窗要
         從「上次使用的資料夾」或「預設資料夾」開啟（設定會記住，不佔用主畫面版面）
+  v2.9  新增「缺集」偵測（集數編號中間有空缺）與「疑似重複」偵測（不同集數的影片長度與
+        檔案大小完全相同），在結果中以橘紅色特別標記
 """
-VERSION = "v2.8"
+VERSION = "v2.9"
 
 import json
 import math
@@ -469,7 +471,7 @@ def cached_probe(ffprobe, filepath):
     key = (filepath, st.st_size, st.st_mtime_ns)
     hit = _CACHE.get(key)
     if hit is None:
-        hit = _CACHE[key] = probe(ffprobe, filepath)
+        hit = _CACHE[key] = (*probe(ffprobe, filepath), st.st_size)  # (秒數, 寬, 高, 檔案大小)
     return hit
 
 
@@ -561,6 +563,26 @@ def scan_folder(folder, merge_all=False):
     return groups, notes
 
 
+def fmt_time_ms(seconds):
+    """HH:MM:SS.mmm（疑似重複時用毫秒精度顯示）"""
+    ms = int(round(seconds * 1000))
+    return f"{ms // 3600000:02d}:{ms % 3600000 // 60000:02d}:{ms % 60000 // 1000:02d}.{ms % 1000:03d}"
+
+
+def find_missing(eps):
+    """集數編號最小～最大之間缺少的集數"""
+    eps = set(eps)
+    return [n for n in range(min(eps), max(eps) + 1) if n not in eps] if eps else []
+
+
+def find_duplicates(results):
+    """長度（到毫秒）與檔案大小（位元組）皆相同的不同集數 -> 很可能是同一集重複"""
+    buckets = defaultdict(list)
+    for ep, (sec, _w, _h, size) in results.items():
+        buckets[(size, round(sec, 3))].append(ep)
+    return [(sorted(eps), key) for key, eps in buckets.items() if len(eps) > 1]
+
+
 def build_report(folder, episodes, ffprobe, progress=None, notes=None):
     items = sorted(episodes.items())
     total = len(items)
@@ -580,9 +602,9 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
             if progress:
                 progress(done, total, fname)
 
-    total_sec = math.fsum(sec for sec, _, _ in results.values())  # 精確加總（含毫秒）
+    total_sec = math.fsum(r[0] for r in results.values())  # 精確加總（含毫秒）
     res_map = defaultdict(list)
-    for ep, (_, w, h) in results.items():
+    for ep, (_, w, h, _) in results.items():
         res_map[f"{w}x{h}"].append(ep)
 
     lines = [f"{len(episodes)}集", f"總時長：{fmt_time(total_sec)}"]
@@ -592,6 +614,16 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
         lines.append("解析度：")
         for res, eps in sorted(res_map.items(), key=lambda kv: (-len(kv[1]), min(kv[1]))):
             lines.append(f"{res}:{compress_ranges(eps)}")
+
+    # 以「標題行以【開頭、空白行結束」的區塊呈現，介面會以橘紅色標記這些區塊
+    missing = find_missing(episodes)
+    if missing:
+        lines += ["", f"【缺集】共 {len(missing)} 集：{compress_ranges(missing)}"]
+    dups = find_duplicates(results)
+    if dups:
+        lines += ["", "【疑似重複】長度與檔案大小皆完全相同，可能是同一集重複："]
+        for eps, (size, sec) in dups:
+            lines.append(f"第{compress_ranges(eps)}集（{fmt_time_ms(sec)}，{size / 1048576:.2f} MB）")
     if notes:
         lines += ["", "【提示】"] + notes
     if errors:
@@ -715,6 +747,7 @@ class App(tk.Tk):
                             highlightthickness=0, borderwidth=0)
         self.text.pack(side="left", fill="x", expand=True)
         self.sb.config(command=self.text.yview)
+        self.text.tag_configure("warn", foreground="#c2410c")  # 缺集／疑似重複等警示區塊
 
     def _resize(self, initial=False):
         """視窗貼合內容；保留目前寬度與位置，並確保不超出螢幕底部"""
@@ -940,6 +973,14 @@ class App(tk.Tk):
     def done(self, report):
         self.text.delete("1.0", "end")
         self.text.insert("end", report)
+        in_warn = False  # 以「【」開頭的標題行起，到空白行止，整區塊標色
+        for i, line in enumerate(report.split("\n"), 1):
+            if line.startswith("【"):
+                in_warn = True
+            elif not line.strip():
+                in_warn = False
+            if in_warn:
+                self.text.tag_add("warn", f"{i}.0", f"{i}.end")
         self._fit_text()
         self.status_var.set("")
         self.btn_run.state(["!disabled"])
