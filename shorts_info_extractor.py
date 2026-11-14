@@ -43,8 +43,10 @@ Shorts Info Extractor（影片資訊統計工具）
         只顯示在視窗標題與下載檔名），避免釘選的捷徑因檔名隨版本改變而失效
   v2.9.2 exe 內嵌 Windows 版本資訊（檔案內容的「詳細資料」可看到版本，工作列提示名稱也
         改為 Shorts Info Extractor）；圖示檔改用最通用的格式（小尺寸 BMP、256 為 PNG）
+  v3.0  新增「缺字幕」檢查：每一集是否有同名的 .srt，沒有的以橘紅色提醒；所有橘紅色提醒
+        （缺集、缺字幕、疑似重複）只顯示在畫面上，「複製結果」不會複製這些內容
 """
-VERSION = "v2.9.2"
+VERSION = "v3.0"
 
 import json
 import math
@@ -722,6 +724,28 @@ def find_duplicates(results):
     return [(sorted(eps), key) for key, eps in buckets.items() if len(eps) > 1]
 
 
+def find_missing_srt(folder, episodes):
+    """沒有同名 .srt 的集數（以影片檔名主檔名比對，不分大小寫）"""
+    try:
+        names = {n.lower() for n in os.listdir(folder)}
+    except OSError:
+        return []
+    return sorted(ep for ep, fname in episodes.items()
+                  if os.path.splitext(fname)[0].lower() + ".srt" not in names)
+
+
+def warn_line_flags(lines):
+    """以「【」開頭的行起，到空白行止，視為警示區塊；回傳每一行是否屬於警示區塊"""
+    flags, in_warn = [], False
+    for line in lines:
+        if line.startswith("【"):
+            in_warn = True
+        elif not line.strip():
+            in_warn = False
+        flags.append(in_warn)
+    return flags
+
+
 def build_report(folder, episodes, ffprobe, progress=None, notes=None):
     items = sorted(episodes.items())
     total = len(items)
@@ -758,6 +782,12 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
     missing = find_missing(episodes)
     if missing:
         lines += ["", f"【缺集】共 {len(missing)} 集：{compress_ranges(missing)}"]
+    no_srt = find_missing_srt(folder, episodes)
+    if no_srt:
+        if len(no_srt) == len(episodes):
+            lines += ["", f"【缺字幕】全部 {len(episodes)} 集都沒有同名的 .srt"]
+        else:
+            lines += ["", f"【缺字幕】共 {len(no_srt)} 集沒有同名的 .srt：{compress_ranges(no_srt)}"]
     dups = find_duplicates(results)
     if dups:
         lines += ["", "【疑似重複】長度與檔案大小皆完全相同，可能是同一集重複："]
@@ -791,6 +821,7 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.merge_all = tk.BooleanVar(value=False)
         self._toast = None
+        self.clean_text = ""  # 供「複製結果」使用：不含橘紅色提醒區塊
         self._set_icon()
         self._style()
         self._build()
@@ -1076,6 +1107,7 @@ class App(tk.Tk):
         notes = self.notes.get(title, [])
         self.btn_run.state(["disabled"])
         self.text.delete("1.0", "end")
+        self.clean_text = ""
         self.text.insert("end", f"統計中…\n使用 ffprobe：{ffprobe}")
         self._fit_text()
         self.status_var.set("")
@@ -1112,20 +1144,18 @@ class App(tk.Tk):
     def done(self, report):
         self.text.delete("1.0", "end")
         self.text.insert("end", report)
-        in_warn = False  # 以「【」開頭的標題行起，到空白行止，整區塊標色
-        for i, line in enumerate(report.split("\n"), 1):
-            if line.startswith("【"):
-                in_warn = True
-            elif not line.strip():
-                in_warn = False
-            if in_warn:
+        lines = report.split("\n")
+        flags = warn_line_flags(lines)
+        for i, is_warn in enumerate(flags, 1):          # 警示區塊標橘紅色
+            if is_warn:
                 self.text.tag_add("warn", f"{i}.0", f"{i}.end")
+        self.clean_text = "\n".join(l for l, w in zip(lines, flags) if not w).strip()
         self._fit_text()
         self.status_var.set("")
         self.btn_run.state(["!disabled"])
 
     def copy(self):
-        content = self.text.get("1.0", "end").strip()
+        content = self.clean_text.strip()  # 橘紅色提醒（缺集、缺字幕、疑似重複等）不複製
         if not content:
             self.toast("沒有可複製的內容")
             return
