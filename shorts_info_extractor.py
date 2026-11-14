@@ -41,8 +41,10 @@ Shorts Info Extractor（影片資訊統計工具）
   v2.9.1 圖示改為去背（透明底）並放大；視窗圖示內嵌多種尺寸（128/64/48/32/16）；設定工作列
         應用程式識別碼，釘選到工作列更穩定；exe 檔名固定為 ShortsInfoExtractor.exe（版本
         只顯示在視窗標題與下載檔名），避免釘選的捷徑因檔名隨版本改變而失效
+  v2.9.2 exe 內嵌 Windows 版本資訊（檔案內容的「詳細資料」可看到版本，工作列提示名稱也
+        改為 Shorts Info Extractor）；圖示檔改用最通用的格式（小尺寸 BMP、256 為 PNG）
 """
-VERSION = "v2.9.1"
+VERSION = "v2.9.2"
 
 import json
 import math
