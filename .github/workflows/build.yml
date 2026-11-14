@@ -35,10 +35,10 @@ jobs:
           python -m pip install pyinstaller
           $icon = @()
           if (Test-Path ShortsInfoExtractor.ico) { $icon = @("--icon", "ShortsInfoExtractor.ico") }
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name "ShortsInfoExtractor_$env:APP_VERSION" @icon --add-binary "ffprobe.exe;." shorts_info_extractor.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ShortsInfoExtractor @icon --add-binary "ffprobe.exe;." shorts_info_extractor.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: ShortsInfoExtractor_${{ env.APP_VERSION }}
-          path: dist/ShortsInfoExtractor_*.exe
+          path: dist/ShortsInfoExtractor.exe
           retention-days: 90
