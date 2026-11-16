@@ -45,8 +45,11 @@ Shorts Info Extractor（影片資訊統計工具）
         改為 Shorts Info Extractor）；圖示檔改用最通用的格式（小尺寸 BMP、256 為 PNG）
   v3.0  新增「缺字幕」檢查：每一集是否有同名的 .srt，沒有的以橘紅色提醒；所有橘紅色提醒
         （缺集、缺字幕、疑似重複）只顯示在畫面上，「複製結果」不會複製這些內容
+  v3.1  新增全域快捷鍵（僅 Windows）：在檔案總管選取檔案或資料夾後按快捷鍵，自動載入該資料夾；
+        快捷鍵可自訂，設定時會偵測是否與其他程式／系統的全域快捷鍵衝突；另支援以命令列
+        參數指定資料夾（可搭配「傳送到」使用）
 """
-VERSION = "v3.0"
+VERSION = "v3.1"
 
 import json
 import math
@@ -57,6 +60,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 from collections import Counter, defaultdict
@@ -800,6 +804,174 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- 全域快捷鍵（僅 Windows）
+IS_WINDOWS = os.name == "nt"
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
+WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
+MOD_ORDER = ("ctrl", "alt", "shift")
+MOD_NAMES = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift"}
+# 只在特定程式視窗內有效的常見快捷鍵：Windows 無法偵測，先列入黑名單
+HOTKEY_BLACKLIST = {
+    "Ctrl+Shift+C": "檔案總管的「複製路徑」（本功能會使用它）",
+    "Ctrl+Shift+N": "檔案總管／瀏覽器的「新增資料夾／無痕視窗」",
+    "Ctrl+Shift+E": "檔案總管的「展開所有資料夾」",
+    "Ctrl+Shift+T": "瀏覽器的「重新開啟關閉的分頁」",
+    "Ctrl+Shift+W": "瀏覽器的「關閉視窗」",
+    "Ctrl+Shift+V": "「貼上純文字」",
+    "Ctrl+Shift+P": "瀏覽器／編輯器的「無痕視窗／命令列」",
+    "Ctrl+Shift+I": "瀏覽器的「開發人員工具」",
+    "Ctrl+Shift+B": "瀏覽器的「顯示書籤列」",
+    "Ctrl+Alt+Z": "常見螢幕錄影／截圖軟體的快捷鍵",
+}
+
+
+def combo_label(mods, key):
+    return "+".join([MOD_NAMES[m] for m in MOD_ORDER if m in mods] + [key])
+
+
+def mods_from_state(state, windows=None):
+    """由 Tk 事件的 state 取得修飾鍵（Windows 的 Alt 為 0x20000；其他系統為 Mod1=0x8）"""
+    windows = IS_WINDOWS if windows is None else windows
+    mods = set()
+    if state & 0x4:
+        mods.add("ctrl")
+    if state & (0x20000 if windows else 0x8):
+        mods.add("alt")
+    if state & 0x1:
+        mods.add("shift")
+    return mods
+
+
+def key_from_event(keycode, keysym, windows=None):
+    """取得支援的主按鍵（A-Z、0-9、F1-F12）；不支援回傳 None。Windows 以虛擬鍵碼判斷，
+    不受 Shift 與輸入法影響。"""
+    windows = IS_WINDOWS if windows is None else windows
+    if windows:
+        if 65 <= keycode <= 90 or 48 <= keycode <= 57:
+            return chr(keycode)
+        if 112 <= keycode <= 123:
+            return f"F{keycode - 111}"
+        return None
+    if len(keysym) == 1 and keysym.isascii() and keysym.isalnum():
+        return keysym.upper()
+    return keysym if re.fullmatch(r"F([1-9]|1[0-2])", keysym) else None
+
+
+def key_to_vk(key):
+    return ord(key) if len(key) == 1 else 0x70 + int(key[1:]) - 1   # A-Z、0-9 同 ASCII；F1=0x70
+
+
+def mods_to_mask(mods):
+    return ((MOD_CONTROL if "ctrl" in mods else 0) | (MOD_ALT if "alt" in mods else 0)
+            | (MOD_SHIFT if "shift" in mods else 0) | MOD_NOREPEAT)
+
+
+def validate_combo(mods, key):
+    """回傳 (是否可用, 說明)"""
+    if not key:
+        return False, "請在修飾鍵之外，再按一個字母、數字或 F1～F12"
+    if len(mods) < 2 or not ({"ctrl", "alt"} & set(mods)):
+        return False, "需要至少兩個修飾鍵且包含 Ctrl 或 Alt（建議 Ctrl+Alt+字母），以免影響打字與其他程式"
+    label = combo_label(mods, key)
+    if label in HOTKEY_BLACKLIST:
+        return False, f"{label} 是{HOTKEY_BLACKLIST[label]}，請換一組"
+    return True, ""
+
+
+def probe_hotkey(mods, key):
+    """測試能否註冊為全域快捷鍵（立即取消）。回傳 (可用, 錯誤碼)；1409 代表已被其他程式註冊"""
+    if not IS_WINDOWS:
+        return True, 0
+    import ctypes
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    if not u.RegisterHotKey(None, 0x5A5A, mods_to_mask(mods), key_to_vk(key)):
+        return False, ctypes.get_last_error()
+    u.UnregisterHotKey(None, 0x5A5A)
+    return True, 0
+
+
+class HotkeyManager:
+    """在獨立執行緒註冊並接收全域快捷鍵（RegisterHotKey 綁定註冊的執行緒，需要自己的訊息迴圈）"""
+
+    def __init__(self, out_queue):
+        self.q, self.thread, self.tid, self.error = out_queue, None, None, 0
+
+    def start(self, mods, key):
+        """回傳 (成功與否, 錯誤碼)"""
+        self.stop()
+        if not IS_WINDOWS:
+            return False, -1
+        ready, self.error = threading.Event(), 0
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       args=(mods_to_mask(mods), key_to_vk(key), ready))
+        self.thread.start()
+        ready.wait(2)
+        if self.error:
+            self.thread = None
+            return False, self.error
+        return True, 0
+
+    def stop(self):
+        if self.thread and self.tid and IS_WINDOWS:
+            import ctypes
+            ctypes.WinDLL("user32").PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+            self.thread.join(1)
+        self.thread = self.tid = None
+
+    def _run(self, mask, vk, ready):
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        self.tid = ctypes.WinDLL("kernel32").GetCurrentThreadId()
+        if not u.RegisterHotKey(None, 1, mask, vk):
+            self.error = ctypes.get_last_error() or -2
+            ready.set()
+            return
+        ready.set()
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                self.q.put(("hotkey", u.GetForegroundWindow()))   # 按下瞬間的前景視窗
+        u.UnregisterHotKey(None, 1)
+
+
+def is_explorer_window(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return False
+    import ctypes
+    buf = ctypes.create_unicode_buffer(256)
+    ctypes.WinDLL("user32").GetClassNameW(ctypes.c_void_p(hwnd), buf, 256)
+    return buf.value in ("CabinetWClass", "ExploreWClass")
+
+
+def send_copy_as_path(timeout=1.5):
+    """等使用者放開快捷鍵後，對前景的檔案總管送出 Ctrl+Shift+C（複製所選項目的路徑）"""
+    import ctypes
+    u = ctypes.WinDLL("user32")
+    deadline = time.time() + timeout
+    while time.time() < deadline and any(u.GetAsyncKeyState(vk) & 0x8000
+                                         for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+        time.sleep(0.02)
+    for vk in (0x11, 0x10, 0x43):          # Ctrl、Shift、C 按下
+        u.keybd_event(vk, 0, 0, 0)
+    for vk in (0x43, 0x10, 0x11):          # 放開
+        u.keybd_event(vk, 0, 2, 0)
+
+
+def resolve_folder(text):
+    """文字（可能帶引號、多行、檔案或資料夾路徑）轉成資料夾路徑；無法判讀回傳 None"""
+    for line in (text or "").splitlines():
+        p = line.strip().strip("\"'").strip()
+        if not p:
+            continue
+        p = os.path.expandvars(os.path.expanduser(p))
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        return os.path.normpath(p) if os.path.isdir(p) else None
+    return None
+
+
 # ---------------------------------------------------------------- 介面
 BG = "#f4f5f7"
 FG = "#1f2937"
@@ -822,10 +994,18 @@ class App(tk.Tk):
         self.merge_all = tk.BooleanVar(value=False)
         self._toast = None
         self.clean_text = ""  # 供「複製結果」使用：不含橘紅色提醒區塊
+        self.hk_queue = queue.Queue()
+        self.hk = HotkeyManager(self.hk_queue)
+        self.hk_state = "off"  # off 未啟用／on 啟用中／conflict 與其他程式衝突
+        self._hk_busy = False
+        self.hk_autorun = tk.BooleanVar(value=bool(self.cfg.get("hotkey_autorun", False)))
         self._set_icon()
         self._style()
         self._build()
         self._resize(initial=True)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._poll_hotkey)
+        self.after(600, lambda: self.apply_hotkey())
 
     # --- 外觀
     def _set_icon(self):
@@ -971,8 +1151,12 @@ class App(tk.Tk):
         tk.Label(t, text=msg, bg="#111827", fg="white", padx=22, pady=9).pack()
         self.update_idletasks()
         t.update_idletasks()
-        x = self.winfo_rootx() + (self.winfo_width() - t.winfo_width()) // 2
-        y = self.winfo_rooty() + self.winfo_height() - t.winfo_height() - 64
+        if self.state() == "iconic" or not self.winfo_viewable():
+            x = (self.winfo_screenwidth() - t.winfo_width()) // 2
+            y = self.winfo_screenheight() - t.winfo_height() - 140
+        else:
+            x = self.winfo_rootx() + (self.winfo_width() - t.winfo_width()) // 2
+            y = self.winfo_rooty() + self.winfo_height() - t.winfo_height() - 64
         t.geometry(f"+{x}+{y}")
         t.after(ms, lambda: (t.destroy(), setattr(self, "_toast", None)))
 
@@ -991,6 +1175,12 @@ class App(tk.Tk):
                                   value="last", command=self.on_mode)
         self.menu.add_radiobutton(label="預設資料夾", variable=self.start_mode,
                                   value="default", command=self.on_mode)
+        self.menu.add_separator()
+        self.menu.add_command(label="", state="disabled")                          # 8 快捷鍵狀態（顯示用）
+        self.menu.add_command(label="設定快捷鍵…", command=self.open_hotkey_dialog)   # 9
+        self.menu.add_command(label="停用快捷鍵", command=self.disable_hotkey)        # 10
+        self.menu.add_checkbutton(label="按快捷鍵載入後自動開始統計",
+                                  variable=self.hk_autorun, command=self.on_autorun)  # 11
         mb["menu"] = self.menu
 
     @staticmethod
@@ -1001,6 +1191,136 @@ class App(tk.Tk):
         d = self.cfg.get("default_folder", "")
         self.menu.entryconfig(1, label=f"目前預設：{self._short(d)}" if d else "目前預設：尚未設定")
         self.menu.entryconfig(2, state="normal" if d else "disabled")
+        hk = self.cfg.get("hotkey")
+        if not IS_WINDOWS:
+            text = "快捷鍵：僅支援 Windows"
+        elif not hk:
+            text = "快捷鍵：尚未設定"
+        else:
+            status = {"on": "啟用中", "conflict": "與其他程式衝突，未啟用", "off": "已停用"}[self.hk_state]
+            text = f"快捷鍵：{combo_label(hk['mods'], hk['key'])}（{status}）"
+        self.menu.entryconfig(8, label=text)
+        self.menu.entryconfig(10, state="normal" if self.hk_state == "on" else "disabled")
+
+    # --- 全域快捷鍵
+    def apply_hotkey(self):
+        """依設定檔註冊（或取消）全域快捷鍵"""
+        hk = self.cfg.get("hotkey")
+        self.hk.stop()
+        self.hk_state = "off"
+        if not IS_WINDOWS or not hk or not self.cfg.get("hotkey_enabled", True):
+            return
+        ok, _err = self.hk.start(hk["mods"], hk["key"])
+        if ok:
+            self.hk_state = "on"
+        else:
+            self.hk_state = "conflict"
+            self.toast(f"快捷鍵 {combo_label(hk['mods'], hk['key'])} 已被其他程式或系統使用，"
+                       "未啟用（請到「設定」更換）", 3500)
+
+    def set_hotkey(self, mods, key):
+        self.cfg["hotkey"] = {"mods": [m for m in MOD_ORDER if m in mods], "key": key}
+        self.cfg["hotkey_enabled"] = True
+        save_config(self.cfg)
+        self.apply_hotkey()
+        if self.hk_state == "on":
+            self.toast(f"已啟用快捷鍵 {combo_label(mods, key)}")
+
+    def disable_hotkey(self):
+        self.cfg["hotkey_enabled"] = False
+        save_config(self.cfg)
+        self.apply_hotkey()
+        self.toast("已停用快捷鍵")
+
+    def on_autorun(self):
+        self.cfg["hotkey_autorun"] = bool(self.hk_autorun.get())
+        save_config(self.cfg)
+
+    def open_hotkey_dialog(self):
+        if IS_WINDOWS:
+            HotkeyDialog(self)
+        else:
+            self.toast("快捷鍵功能僅支援 Windows", 2000)
+
+    def _poll_hotkey(self):
+        try:
+            while True:
+                kind, hwnd = self.hk_queue.get_nowait()
+                if kind == "hotkey":
+                    self.on_hotkey(hwnd)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_hotkey)
+
+    def on_hotkey(self, hwnd):
+        """按下快捷鍵：對前景的檔案總管送出「複製路徑」，讀取剪貼簿後載入該資料夾"""
+        if self._hk_busy:
+            return
+        if not is_explorer_window(hwnd):
+            self.toast("請在「檔案總管」視窗中選取檔案或資料夾後再按快捷鍵", 2600)
+            return
+        self._hk_busy = True
+        try:
+            old = self.clipboard_get()           # 先記住原本的文字剪貼簿，結束後還原
+        except tk.TclError:
+            old = None
+        sentinel = f"__SIE_{time.time_ns()}__"   # 以暗號判斷檔案總管是否已寫入新內容
+        self.clipboard_clear()
+        self.clipboard_append(sentinel)
+        threading.Thread(target=send_copy_as_path, daemon=True).start()
+        self._hk_wait(old, sentinel, time.time())
+
+    def _hk_wait(self, old, sentinel, t0):
+        try:
+            cur = self.clipboard_get()
+        except tk.TclError:
+            cur = None
+        if cur and cur != sentinel:
+            self._hk_finish(old, cur)
+        elif time.time() - t0 > 2.5:
+            self._hk_finish(old, None)
+        else:
+            self.after(80, lambda: self._hk_wait(old, sentinel, t0))
+
+    def _hk_finish(self, old, text):
+        self._hk_busy = False
+        if old is not None:                       # 還原原本的文字剪貼簿
+            self.clipboard_clear()
+            self.clipboard_append(old)
+        if text is None:
+            self.toast("沒有取得路徑：請先在檔案清單中點選檔案或資料夾（不要停在網址列）", 3200)
+            return
+        folder = resolve_folder(text)
+        if not folder:
+            self.toast("無法判讀所選項目的路徑", 2600)
+            return
+        self.load_folder(folder)
+
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(300, lambda: self.attributes("-topmost", False))
+        self.focus_force()
+
+    def load_folder(self, folder):
+        """載入資料夾（供快捷鍵與命令列參數使用）；若已開啟「自動開始統計」則直接統計"""
+        self.folder_var.set(folder)
+        self.rescan()
+        self.show_window()
+        if self.cfg.get("hotkey_autorun") and self.groups and "disabled" not in self.btn_run.state():
+            self.run()
+
+    def open_path(self, text):
+        folder = resolve_folder(text)
+        if folder:
+            self.load_folder(folder)
+        else:
+            self.toast("找不到指定的資料夾", 2600)
+
+    def _on_close(self):
+        self.hk.stop()
+        self.destroy()
 
     def set_default_folder(self):
         cur = self.cfg.get("default_folder", "")
@@ -1165,6 +1485,84 @@ class App(tk.Tk):
         self.toast("已複製到剪貼簿")
 
 
+class HotkeyDialog(tk.Toplevel):
+    """按下想用的組合鍵 → 檢查規則與是否與其他程式／系統的全域快捷鍵衝突"""
+
+    MODIFIER_KEYSYMS = {"Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R",
+                        "Meta_L", "Meta_R", "Super_L", "Super_R", "Caps_Lock", "Num_Lock"}
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.result = app, None
+        app.hk.stop()  # 設定期間先暫停目前的快捷鍵，才能偵測與重新輸入同一組
+        self.title("設定快捷鍵")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+        pad = ttk.Frame(self, padding=18)
+        pad.pack()
+        ttk.Label(pad, text="請按下想使用的組合鍵", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(pad, text="需包含 Ctrl 或 Alt，並再加一個修飾鍵，例如 Ctrl+Alt+E",
+                  style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+        self.combo_var = tk.StringVar(value="（等待按鍵…）")
+        tk.Label(pad, textvariable=self.combo_var, font=("Consolas", 16, "bold"), bg="white", fg=FG,
+                 width=24, pady=10, highlightthickness=1, highlightbackground=BORDER).pack(fill="x")
+        self.msg_var = tk.StringVar()
+        self.msg = tk.Label(pad, textvariable=self.msg_var, bg=BG, wraplength=360, justify="left")
+        self.msg.pack(anchor="w", pady=(8, 12))
+        row = ttk.Frame(pad)
+        row.pack(fill="x")
+        self.btn_ok = ttk.Button(row, text="確定", style="Accent.TButton", command=self.ok, state="disabled")
+        self.btn_ok.pack(side="right")
+        ttk.Button(row, text="取消", command=self.cancel).pack(side="right", padx=(0, 8))
+        self.bind("<KeyPress>", self.on_key)
+        self.bind("<Escape>", lambda _e: self.cancel())
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_reqwidth()) // 2
+        y = app.winfo_rooty() + 60
+        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.grab_set()
+        self.focus_force()
+
+    def _say(self, text, color):
+        self.msg_var.set(text)
+        self.msg.config(fg=color)
+
+    def on_key(self, event):
+        if event.keysym in self.MODIFIER_KEYSYMS:
+            return "break"
+        mods = mods_from_state(event.state)
+        key = key_from_event(event.keycode, event.keysym)
+        self.result = None
+        self.btn_ok.state(["disabled"])
+        self.combo_var.set(combo_label(mods, key) if key else "（不支援的按鍵）")
+        ok, msg = validate_combo(mods, key)
+        if not ok:
+            self._say(msg, "#b91c1c")
+            return "break"
+        free, err = probe_hotkey(mods, key)
+        if not free:
+            why = ("已被其他程式或系統註冊為全域快捷鍵" if err == 1409 else f"無法註冊（錯誤碼 {err}）")
+            self._say(f"✗ {combo_label(mods, key)} {why}，請換一組", "#b91c1c")
+            return "break"
+        self.result = (mods, key)
+        self.btn_ok.state(["!disabled"])
+        self._say("✓ 目前沒有與其他程式或系統的全域快捷鍵衝突\n"
+                  "（無法偵測只在特定程式視窗內有效的快捷鍵）", "#15803d")
+        return "break"
+
+    def ok(self):
+        if self.result:
+            mods, key = self.result
+            self.destroy()
+            self.app.set_hotkey(mods, key)
+
+    def cancel(self):
+        self.destroy()
+        self.app.apply_hotkey()  # 還原原本的快捷鍵
+
+
 def set_app_id():
     """指定固定的應用程式識別碼，讓工作列釘選、分組與圖示穩定（僅 Windows 有作用）"""
     if os.name == "nt":
@@ -1177,4 +1575,7 @@ def set_app_id():
 
 if __name__ == "__main__":
     set_app_id()
-    App().mainloop()
+    app = App()
+    if len(sys.argv) > 1:  # 命令列參數：資料夾或檔案路徑（可搭配「傳送到」）
+        app.after(300, lambda: app.open_path(sys.argv[1]))
+    app.mainloop()
