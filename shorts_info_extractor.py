@@ -48,8 +48,11 @@ Shorts Info Extractor（影片資訊統計工具）
   v3.1  新增全域快捷鍵（僅 Windows）：在檔案總管選取檔案或資料夾後按快捷鍵，自動載入該資料夾；
         快捷鍵可自訂，設定時會偵測是否與其他程式／系統的全域快捷鍵衝突；另支援以命令列
         參數指定資料夾（可搭配「傳送到」使用）
+  v3.2  修正解析度誤判：影片若內嵌封面圖（縮圖），且封面圖排在檔案結構最前面，會被誤當成影片
+        而讀到封面圖的尺寸。改為排除封面圖（attached_pic／單張圖片串流）後，再挑選真正的影片
+        串流；含多個影像串流的集數會在「提示」中列出
 """
-VERSION = "v3.1"
+VERSION = "v3.2"
 
 import json
 import math
@@ -577,10 +580,31 @@ def find_ffprobe():
     return shutil.which("ffprobe")
 
 
+IMAGE_CODECS = {"mjpeg", "png", "bmp", "webp", "tiff", "jpegls", "jpeg2000"}
+
+
+def pick_video_stream(streams):
+    """從所有影像串流中挑出真正的影片：排除內嵌的封面圖（attached_pic，或只有一張畫面的圖片
+    串流）；剩下多個時取畫面最大者。回傳 (串流, 被忽略的其他影像串流數)"""
+    vids = [s for s in streams if s.get("width") and s.get("height")]
+    if not vids:
+        raise ValueError("找不到影像串流")
+
+    def is_cover(s):
+        if (s.get("disposition") or {}).get("attached_pic") == 1:
+            return True
+        return s.get("codec_name") in IMAGE_CODECS and s.get("nb_frames") in (None, "N/A", "0", "1")
+
+    real = [s for s in vids if not is_cover(s)] or vids
+    best = max(real, key=lambda s: int(s["width"]) * int(s["height"]))   # 平手取最前面的
+    return best, len(vids) - 1
+
+
 def _run_probe(ffprobe, filepath, extra):
     cmd = [
-        ffprobe, "-v", "error", *extra, "-select_streams", "v:0",
-        "-show_entries", "stream=width,height:format=duration",
+        ffprobe, "-v", "error", *extra, "-select_streams", "v",
+        "-show_entries", "stream=index,codec_name,width,height,nb_frames:stream_disposition=attached_pic"
+                         ":format=duration",
         "-of", "json", filepath,
     ]
     flags = 0
@@ -595,17 +619,17 @@ def _run_probe(ffprobe, filepath, extra):
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip() or "ffprobe 執行失敗")
     data = json.loads(out.stdout)
-    stream = data["streams"][0]
-    return float(data["format"]["duration"]), int(stream["width"]), int(stream["height"])
+    stream, extra_streams = pick_video_stream(data["streams"])
+    return float(data["format"]["duration"]), int(stream["width"]), int(stream["height"]), extra_streams
 
 
 def probe(ffprobe, filepath):
-    """回傳 (秒數, 寬, 高)；秒數為 ffprobe 回報的精確值（含毫秒）。
+    """回傳 (秒數, 寬, 高, 被忽略的其他影像串流數)；秒數為 ffprobe 回報的精確值（含毫秒）。
     先用小探測量快速讀取；若結果不完整或失敗，退回預設的完整探測，確保結果一致。"""
     try:
-        sec, w, h = _run_probe(ffprobe, filepath, FAST_PROBE)
+        sec, w, h, extra_streams = _run_probe(ffprobe, filepath, FAST_PROBE)
         if sec > 0 and w > 0 and h > 0:
-            return sec, w, h
+            return sec, w, h, extra_streams
     except Exception:  # noqa
         pass
     return _run_probe(ffprobe, filepath, [])
@@ -616,7 +640,7 @@ def cached_probe(ffprobe, filepath):
     key = (filepath, st.st_size, st.st_mtime_ns)
     hit = _CACHE.get(key)
     if hit is None:
-        hit = _CACHE[key] = (*probe(ffprobe, filepath), st.st_size)  # (秒數, 寬, 高, 檔案大小)
+        hit = _CACHE[key] = (*probe(ffprobe, filepath), st.st_size)  # (秒數, 寬, 高, 其他影像串流數, 檔案大小)
     return hit
 
 
@@ -723,7 +747,7 @@ def find_missing(eps):
 def find_duplicates(results):
     """長度（到毫秒）與檔案大小（位元組）皆相同的不同集數 -> 很可能是同一集重複"""
     buckets = defaultdict(list)
-    for ep, (sec, _w, _h, size) in results.items():
+    for ep, (sec, _w, _h, _x, size) in results.items():
         buckets[(size, round(sec, 3))].append(ep)
     return [(sorted(eps), key) for key, eps in buckets.items() if len(eps) > 1]
 
@@ -771,7 +795,7 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
 
     total_sec = math.fsum(r[0] for r in results.values())  # 精確加總（含毫秒）
     res_map = defaultdict(list)
-    for ep, (_, w, h, _) in results.items():
+    for ep, (_, w, h, _x, _size) in results.items():
         res_map[f"{w}x{h}"].append(ep)
 
     lines = [f"{len(episodes)}集", f"總時長：{fmt_time(total_sec)}"]
@@ -797,8 +821,13 @@ def build_report(folder, episodes, ffprobe, progress=None, notes=None):
         lines += ["", "【疑似重複】長度與檔案大小皆完全相同，可能是同一集重複："]
         for eps, (size, sec) in dups:
             lines.append(f"第{compress_ranges(eps)}集（{fmt_time_ms(sec)}，{size / 1048576:.2f} MB）")
-    if notes:
-        lines += ["", "【提示】"] + notes
+    tips = []
+    multi = sorted(ep for ep, r in results.items() if r[3])
+    if multi:
+        tips.append(f"{len(multi)} 集含多個影像串流（如封面圖），解析度以主影像串流為準：{compress_ranges(multi)}")
+    tips += notes or []
+    if tips:
+        lines += ["", "【提示】"] + tips
     if errors:
         lines += ["", "【錯誤】"] + [msg for _, msg in sorted(errors)]
     return "\n".join(lines)
