@@ -47,3 +47,7 @@ Shorts Info Extractor（影片資訊統計工具）
         改為 Shorts Info Extractor）；圖示檔改用最通用的格式（小尺寸 BMP、256 為 PNG）
   v3.0  新增「缺字幕」檢查：每一集是否有同名的 .srt，沒有的以橘紅色提醒；所有橘紅色提醒
         （缺集、缺字幕、疑似重複）只顯示在畫面上，「複製結果」不會複製這些內容）
+
+## License
+
+MIT, see [LICENSE](LICENSE).
